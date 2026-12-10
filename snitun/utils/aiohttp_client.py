@@ -8,7 +8,7 @@ import ssl
 from typing import TYPE_CHECKING
 
 from ..client.client_peer import ClientPeer
-from ..client.connector import Connector, TransportConnector
+from ..client.connector import TransportConnector
 from . import DEFAULT_CIPHER, DEFAULT_PROTOCOL_VERSION
 
 if TYPE_CHECKING:
@@ -30,7 +30,7 @@ class SniTunClientAioHttp:
         snitun_port: int | None = None,
     ) -> None:
         """Initialize SniTunClient with aiohttp."""
-        self._connector: Connector | None = None
+        self._connector: TransportConnector | None = None
         self._client = ClientPeer(snitun_server, snitun_port)
         self._server_name = f"{snitun_server}:{snitun_port}"
         # Init interface
@@ -48,6 +48,16 @@ class SniTunClientAioHttp:
         if self._connector:
             return self._connector.access_list
         return None
+
+    def update_ssl_context(self, context: ssl.SSLContext) -> None:
+        """Use a new SSL context for new connections.
+
+        This allows replacing the certificate without reconnecting to snitun.
+        Connections that are already established keep their TLS session.
+        """
+        self._ssl_context = context
+        if self._connector:
+            self._connector.ssl_context = context
 
     def wait(self) -> asyncio.Future[None]:
         """Block until connection to snitun is closed."""
