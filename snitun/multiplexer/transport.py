@@ -151,7 +151,9 @@ class ChannelTransport(Transport):
         """Abort the transport immediately."""
         self.close()
 
-    def write(self, data: bytes) -> None:
+    # Channel messages are built from bytes; the base class also allows
+    # bytearray/memoryview, which callers of this transport don't pass.
+    def write(self, data: bytes) -> None:  # type: ignore[override]
         """Write data to the channel."""
         if self._channel.closing:
             return
