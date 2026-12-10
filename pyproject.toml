@@ -53,6 +53,7 @@ target-version = "py313"
 ignore = [
   "A005",     # https://docs.astral.sh/ruff/rules/stdlib-module-shadowing/
   "ASYNC110", # https://docs.astral.sh/ruff/rules/async-busy-wait/
+  "CPY001",   # https://docs.astral.sh/ruff/rules/missing-copyright-notice/
   "EM101",    # https://docs.astral.sh/ruff/rules/raw-string-in-exception/
   "EM102",    # https://docs.astral.sh/ruff/rules/f-string-in-exception/
   "FBT",      # https://docs.astral.sh/ruff/rules/#flake8-boolean-trap-fbt

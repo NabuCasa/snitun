@@ -1,6 +1,6 @@
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: v6.0.0
     hooks:
       - id: debug-statements
       - id: check-builtin-literals
@@ -14,20 +14,20 @@ repos:
       - id: end-of-file-fixer
       - id: trailing-whitespace
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.12.4
+    rev: v0.17.6
     hooks:
-      - id: ruff
+      - id: ruff-check
         args:
           - --fix
         files: ^((snitun)/.+)?[^/]+\.(py)$
       - id: ruff-format
         files: ^((snitun)/.+)?[^/]+\.(py)$
   - repo: https://github.com/pre-commit/mirrors-prettier
-    rev: v3.0.3
+    rev: v3.1.0
     hooks:
       - id: prettier
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.14.1
+    rev: v2.4.1
     hooks:
       - id: mypy
         additional_dependencies: []
