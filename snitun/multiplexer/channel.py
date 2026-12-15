@@ -204,10 +204,16 @@ class MultiplexerChannel:
             return
         pause_reader = self._local_output_under_water or self._remote_input_under_water
         if self._reader_paused != pause_reader:
-            # Call the callback first, then update state if successful
-            # This ensures state consistency even if callback fails
-            self._pause_resume_reader_callback(pause_reader)
+            # Record the new state before invoking the callback: resuming can
+            # synchronously flush a buffered backlog back into this channel's
+            # output queue, re-crossing the high watermark and re-entering this
+            # method, and that nested pause must see the reader as resumed.
             self._reader_paused = pause_reader
+            try:
+                self._pause_resume_reader_callback(pause_reader)
+            except BaseException:
+                self._reader_paused = not pause_reader
+                raise
 
     @property
     def id(self) -> MultiplexerChannelId:
