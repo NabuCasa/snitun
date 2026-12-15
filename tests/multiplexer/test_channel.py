@@ -445,3 +445,56 @@ async def test_concurrent_pause_resume_race_condition() -> None:
     # Already resumed
     channel.on_remote_input_under_water(False)
     assert callback_count["resume"] == 1
+
+
+async def test_pause_requested_inside_resume_callback_is_kept() -> None:
+    """A resume that refills the output queue must leave the reader paused.
+
+    Resuming the protocol can synchronously flush its buffered backlog into the
+    channel, crossing the high watermark again before the resume callback
+    returns.
+    """
+    output = MultiplexerMultiChannelQueue(
+        OUTGOING_QUEUE_MAX_BYTES_CHANNEL,
+        OUTGOING_QUEUE_LOW_WATERMARK,
+        OUTGOING_QUEUE_HIGH_WATERMARK,
+    )
+    channel = MultiplexerChannel(output, IP_ADDR, snitun.PROTOCOL_VERSION)
+    calls: list[bool] = []
+
+    def refilling_callback(pause: bool) -> None:
+        calls.append(pause)
+        if not pause and len(calls) == 2:
+            channel._on_local_output_under_water(True)
+
+    channel.set_pause_resume_reader_callback(refilling_callback)
+
+    channel._on_local_output_under_water(True)
+    channel._on_local_output_under_water(False)
+
+    assert calls == [True, False, True]
+    assert channel._reader_paused is True
+
+    # The queue draining below the low watermark resumes the reader again
+    channel._on_local_output_under_water(False)
+    assert calls == [True, False, True, False]
+    assert channel._reader_paused is False
+
+
+async def test_failed_pause_resume_callback_keeps_previous_state() -> None:
+    """A callback that raises leaves the recorded reader state unchanged."""
+    output = MultiplexerMultiChannelQueue(
+        OUTGOING_QUEUE_MAX_BYTES_CHANNEL,
+        OUTGOING_QUEUE_LOW_WATERMARK,
+        OUTGOING_QUEUE_HIGH_WATERMARK,
+    )
+    channel = MultiplexerChannel(output, IP_ADDR, snitun.PROTOCOL_VERSION)
+
+    def failing_callback(pause: bool) -> None:
+        raise RuntimeError("callback failed")
+
+    channel.set_pause_resume_reader_callback(failing_callback)
+
+    with pytest.raises(RuntimeError):
+        channel._on_local_output_under_water(True)
+    assert channel._reader_paused is False
