@@ -117,6 +117,19 @@ class TransportConnector(Connector):
         self._protocol_factory = protocol_factory
         self._ssl_context = ssl_context
 
+    @property
+    def ssl_context(self) -> SSLContext:
+        """Return the SSL context used for new connections."""
+        return self._ssl_context
+
+    @ssl_context.setter
+    def ssl_context(self, ssl_context: SSLContext) -> None:
+        """Set the SSL context used for new connections.
+
+        Connections that are already established keep their TLS session.
+        """
+        self._ssl_context = ssl_context
+
     async def _handle_connection(
         self,
         multiplexer: Multiplexer,
