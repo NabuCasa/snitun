@@ -44,6 +44,47 @@ Note: SniTun server does not perform any user authentication! Holding a valid to
 
 The server in [`snitun/server`](snitun/server) is a test server and reference implementation. It is not recommended for production use; see its [README](snitun/server/README.md).
 
+## Client connectors
+
+A connector decides what the client does with a connection that arrives over the multiplexer. All of them accept an optional `AccessList` and are passed to `ClientPeer.start()`; they live in [`snitun/client/connector.py`](snitun/client/connector.py).
+
+- `EndpointConnector(end_host, end_port)` forwards the connection to another `IP:port` over plain TCP.
+- `TransportConnector(protocol_factory, ssl_context)` terminates TLS inside SniTun and connects an `asyncio.Protocol` (for example an aiohttp `RequestHandler`) directly to the channel. `SniTunClientAioHttp` is built on it.
+- `SocketConnector(adopt)` hands the connection to the application as a socket, for servers that do their own socket I/O and TLS.
+
+### SocketConnector
+
+For every connection `SocketConnector` creates a `socket.socketpair()`, awaits `adopt(sock, ip_address)` with one end and the IP address of the remote client, and pumps the bytes between the other end and the multiplexer channel. The bytes are not touched: the application receives the TLS stream of the remote client and terminates TLS itself.
+
+```python
+import asyncio
+import socket
+from ipaddress import IPv4Address, IPv6Address
+
+from snitun.client.client_peer import ClientPeer
+from snitun.client.connector import SocketConnector
+
+
+async def adopt(sock: socket.socket, ip_address: IPv4Address | IPv6Address) -> None:
+    # A server with native I/O takes the socket here, for example
+    # wirehawk: server.adopt_connection(listener, sock, remote_address=...)
+    # With plain asyncio:
+    await asyncio.get_running_loop().connect_accepted_socket(
+        protocol_factory, sock, ssl=ssl_context
+    )
+
+
+client = ClientPeer("snitun.example.com")
+await client.start(SocketConnector(adopt), fernet_token, aes_key, aes_iv)
+```
+
+- `sock` is a connected, non-blocking stream socket. It is not a TCP socket, so `getpeername()` says nothing about the client; use `ip_address`.
+- When `adopt` returns, the application owns the socket and has to close it. When `adopt` raises, SniTun closes the socket, drops that connection and logs the error; other connections are not affected.
+- Closing the socket ends the connection. What the application wrote before is still sent. To refuse a connection, close the socket in `adopt`.
+- When the remote client closes the connection, or the connection to the SniTun server is lost, the application first reads the data that already arrived and then end-of-file (or a connection reset, if data it wrote was not forwarded yet).
+- There is no half-close: `shutdown(SHUT_WR)` ends the connection like a close does, and data of the client that the application did not read yet is discarded.
+- Flow control works in both directions, so a slow reader on either side holds back the writer on the other side instead of filling memory.
+
 ## Configuration via environment variables
 
 The following environment variables, which, to be effective, must be set before importing this package, are available to override internal defaults:
