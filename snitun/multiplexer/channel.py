@@ -235,6 +235,11 @@ class MultiplexerChannel:
         """Return True if channel is in closing state."""
         return self._closing
 
+    @property
+    def output_size(self) -> int:
+        """Return the bytes of this channel that wait in the output queue."""
+        return self._output.size(self._id)
+
     def close(self) -> None:
         """Close channel on next run."""
         _LOGGER.debug("Schedule close channel %s", self._id)
