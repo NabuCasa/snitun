@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 import ipaddress
 import logging
+import socket
 from ssl import SSLContext, SSLError
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..exceptions import MultiplexerTransportClose, MultiplexerTransportError
 from ..multiplexer.channel import ChannelFlowControlBase, MultiplexerChannel
@@ -28,7 +29,7 @@ class Connector(ABC):
     delegates the actual bridging of the channel to a concrete
     implementation through :meth:`_handle_connection`.
 
-    Two implementations are provided:
+    Three implementations are provided:
 
     * :class:`TransportConnector` wraps the channel in a
       :class:`~snitun.multiplexer.transport.ChannelTransport` and upgrades
@@ -38,6 +39,13 @@ class Connector(ABC):
     * :class:`EndpointConnector` forwards the traffic of the channel to
       another ``IP:port`` over a plain TCP connection (the original
       snitun behavior).
+    * :class:`SocketConnector` hands the application one end of a
+      ``socket.socketpair()`` per channel and pumps the raw bytes between
+      the other end and the channel. Use it for a server that does its own
+      socket I/O and TLS and can adopt an already connected socket.
+
+    All three are started the same way, by passing the connector to
+    :meth:`snitun.client.client_peer.ClientPeer.start`.
     """
 
     def __init__(self, access_list: AccessList | None = None) -> None:
@@ -185,6 +193,89 @@ class EndpointConnector(Connector):
             self._end_port,
             self._endpoint_connection_error_callback,
         )
+
+
+class SocketConnector(Connector):
+    """Connector that hands each channel to the application as a socket.
+
+    For every channel a ``socket.socketpair()`` is created. One end is given
+    to the application through the ``adopt`` callback, the other end is
+    pumped to and from the channel. The bytes are passed through unchanged,
+    so the application receives exactly what the remote client sent: with
+    SniTun that is the client's TLS stream, and it is the application that
+    terminates TLS. This suits an HTTP server that does its own socket I/O
+    and TLS and can serve an already connected socket (for example
+    wirehawk's ``adopt_connection(listener, sock, remote_address=...)``);
+    such a server cannot be driven through an ``asyncio.Protocol`` the way
+    :class:`TransportConnector` needs.
+
+    The ``adopt`` contract:
+
+    * It is awaited once per channel with a connected, non-blocking stream
+      socket and the IP address of the remote client. The socket is not a
+      TCP socket (``AF_UNIX`` where available), so ``getpeername()`` tells
+      nothing about the client; use the address that is passed.
+    * When it returns, the application owns the socket and has to close it.
+    * When it raises (this includes cancellation), the socket still belongs
+      to the connector, which closes it and drops the channel. An exception
+      is logged and does not affect other channels or the multiplexer.
+      ``adopt`` must not leave anything behind that still uses the socket
+      when it raises; having closed or detached it already is fine.
+    * Data of the client is already written to the socket while ``adopt``
+      is awaited; nothing is lost if ``adopt`` takes a while to hand the
+      socket to its server.
+
+    Closing:
+
+    * The application refuses or ends a connection by closing its socket.
+      Everything it wrote before is still sent, then the channel is closed.
+    * When the remote client closes the channel, or the multiplexer
+      connection is lost or shut down, the application first receives all
+      data that already arrived for the channel and then end-of-file. If
+      it wrote data that was not forwarded yet, it can get a connection
+      reset in place of the end-of-file. The connection stays around until
+      the application has read that data or closed its socket.
+    * There is no half-close, because the multiplexer protocol has a single
+      CLOSE frame and cannot express one. ``shutdown(SHUT_WR)`` by the
+      application is treated like a close: data that the client sent and the
+      application did not receive yet is discarded.
+
+    Limits:
+
+    * Data waiting in the outgoing queue of the multiplexer is lost if the
+      multiplexer connection itself goes down, as with the other connectors.
+    * Flow control works in both directions. A slow client pauses reading
+      from the socket, which eventually blocks the application's writes, and
+      an application that does not read pauses the remote side once the
+      socket buffer, the write buffer (up to one channel message above its
+      high-water mark) and the channel's incoming queue are full.
+    """
+
+    def __init__(
+        self,
+        adopt: Callable[
+            [socket.socket, ipaddress.IPv4Address | ipaddress.IPv6Address],
+            Awaitable[None],
+        ],
+        access_list: AccessList | None = None,
+    ) -> None:
+        """Initialize SocketConnector.
+
+        adopt takes over one end of the socket pair of a new connection;
+        see the class docstring for its contract.
+        """
+        super().__init__(access_list)
+        self._adopt = adopt
+
+    async def _handle_connection(
+        self,
+        multiplexer: Multiplexer,
+        channel: MultiplexerChannel,
+    ) -> None:
+        """Bridge an accepted channel to a socket pair."""
+        _LOGGER.debug("New connection from %s", channel.ip_address)
+
+        await SocketConnectorHandler(multiplexer, channel).start(self._adopt)
 
 
 class ConnectorHandler:
@@ -417,3 +508,266 @@ class EndpointConnectorHandler(ChannelFlowControlBase):
             if not writer.transport.is_closing():
                 with suppress(OSError):
                     writer.close()
+
+
+class SocketConnectorHandler(asyncio.Protocol):
+    """Pump the data of a channel to and from one end of a socket pair.
+
+    The handler is the ``asyncio.Protocol`` of our end of the pair:
+
+    Socket -> channel:
+        ``data_received()`` puts the data into the channel without waiting.
+        When the channel's output queue or the remote input queue is under
+        water, the channel fires its pause/resume callback and the handler
+        stops or restarts reading from the socket. The kernel socket buffer
+        then fills up and the application's writes block.
+
+    Channel -> socket:
+        A task reads the channel and writes to the transport. When the
+        transport's write buffer is over its high-water mark the transport
+        calls ``pause_writing()`` and the task stops reading the channel
+        until ``resume_writing()``. The channel's input queue then fills up
+        and tells the remote side to pause.
+    """
+
+    # Read size used to collect the data that is left in the socket after
+    # the transport failed; see _salvage_unread().
+    _SALVAGE_READ_SIZE = 262144
+
+    def __init__(self, multiplexer: Multiplexer, channel: MultiplexerChannel) -> None:
+        """Initialize SocketConnectorHandler."""
+        self._multiplexer = multiplexer
+        self._channel = channel
+        self._loop = asyncio.get_running_loop()
+        self._sock: socket.socket | None = None
+        self._transport: asyncio.Transport | None = None
+        self._connection_lost: asyncio.Future[None] = self._loop.create_future()
+        self._drain_waiter: asyncio.Future[None] | None = None
+        self._reading_paused = False
+        self._protocol_created = False
+        self._finished = False
+
+    def _protocol_factory(self) -> SocketConnectorHandler:
+        """Return the protocol for our end of the socket pair.
+
+        The event loop calls this right before it creates the transport, so
+        from here on the transport is responsible for closing our socket.
+        """
+        self._protocol_created = True
+        return self
+
+    def _pause_resume_reader_callback(self, pause: bool) -> None:
+        """Pause or resume reading from the socket on request of the channel."""
+        _LOGGER.debug(
+            "%s reader for %s (%s)",
+            "Pause" if pause else "Resume",
+            self._channel.ip_address,
+            self._channel.id,
+        )
+        # Remember the state: the signal can arrive before the transport is
+        # connected, connection_made() applies it then.
+        self._reading_paused = pause
+        transport = self._transport
+        if transport is None or transport.is_closing():
+            return
+        if pause:
+            transport.pause_reading()
+        else:
+            transport.resume_reading()
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Take the transport of our end of the socket pair."""
+        if TYPE_CHECKING:
+            assert isinstance(transport, asyncio.Transport)
+        self._transport = transport
+        if self._finished:
+            # start() was cancelled while the transport was being set up.
+            transport.abort()
+        elif self._reading_paused:
+            transport.pause_reading()
+
+    def data_received(self, data: bytes) -> None:
+        """Forward data from the application to the channel."""
+        try:
+            self._channel.write_no_wait(data)
+        except MultiplexerTransportClose:
+            # The peer closed the channel. The channel reader finishes the
+            # connection once the data that is on its way to the application
+            # is delivered; what the application still sends has no receiver.
+            pass
+        except (MultiplexerTransportError, RuntimeError):
+            # Reading is paused long before the output queue is full, so this
+            # is not expected. The data cannot be kept and the stream would
+            # have a hole, so the connection ends here.
+            _LOGGER.warning(
+                "Can't forward data to peer for %s (%s), closing connection",
+                self._channel.ip_address,
+                self._channel.id,
+            )
+            if self._transport is not None:
+                self._transport.abort()
+
+    def eof_received(self) -> bool:
+        """Handle end-of-file from the application.
+
+        Everything the application wrote is in the channel at this point.
+        The multiplexer protocol has no half-close, so this ends the
+        connection: start() deletes the channel, which queues the CLOSE
+        after the data that is still waiting to be sent.
+        """
+        if self._transport is not None:
+            self._transport.abort()
+        return False
+
+    def pause_writing(self) -> None:
+        """Stop reading the channel, the socket write buffer is full."""
+        if self._drain_waiter is None:
+            self._drain_waiter = self._loop.create_future()
+
+    def resume_writing(self) -> None:
+        """Continue reading the channel, the socket write buffer drained."""
+        waiter, self._drain_waiter = self._drain_waiter, None
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        """Handle the end of our end of the socket pair."""
+        if exc is not None:
+            _LOGGER.debug(
+                "Socket closed for %s (%s): %s",
+                self._channel.ip_address,
+                self._channel.id,
+                exc,
+            )
+            if not self._finished:
+                self._salvage_unread()
+        # The transport closes the socket after this call.
+        self._sock = None
+        if not self._connection_lost.done():
+            self._connection_lost.set_result(None)
+
+    def _salvage_unread(self) -> None:
+        """Forward what the application wrote before it closed its end.
+
+        A transport that fails stops reading. That happens when we write to
+        an application that already closed its socket, for example a server
+        that answers an upload with an error and closes without reading the
+        rest. Its answer can then still sit unread in our socket; without
+        this it would be lost. The amount is limited by the socket buffer.
+        """
+        if (sock := self._sock) is None:
+            return
+        channel = self._channel
+        try:
+            while data := sock.recv(self._SALVAGE_READ_SIZE):
+                channel.write_no_wait(data)
+        except (
+            OSError,
+            MultiplexerTransportClose,
+            MultiplexerTransportError,
+            RuntimeError,
+        ):
+            # Nothing (more) to read, or nowhere to send it.
+            pass
+
+    async def _channel_to_socket(self, transport: asyncio.Transport) -> None:
+        """Forward data from the channel to the application."""
+        channel = self._channel
+        try:
+            while not transport.is_closing():
+                while (waiter := self._drain_waiter) is not None:
+                    await waiter
+                transport.write(await channel.read())
+        except MultiplexerTransportClose:
+            # The peer closed the channel or the multiplexer went away. All
+            # data that was queued has been written; close() delivers what
+            # is still buffered before it closes the socket.
+            _LOGGER.debug("Peer close connection for %s", channel.id)
+            transport.close()
+        except Exception:
+            _LOGGER.exception(
+                "Unexpected error while forwarding to the socket for %s (%s)",
+                channel.ip_address,
+                channel.id,
+            )
+            transport.abort()
+
+    async def start(
+        self,
+        adopt: Callable[
+            [socket.socket, ipaddress.IPv4Address | ipaddress.IPv6Address],
+            Awaitable[None],
+        ],
+    ) -> None:
+        """Start handler."""
+        channel = self._channel
+        channel.set_pause_resume_reader_callback(self._pause_resume_reader_callback)
+        # The application's end, as long as it is ours to close.
+        app_sock: socket.socket | None = None
+        reader_task: asyncio.Task[None] | None = None
+        try:
+            try:
+                self._sock, app_sock = socket.socketpair()
+                self._sock.setblocking(False)
+                app_sock.setblocking(False)
+                transport, _ = await self._loop.connect_accepted_socket(
+                    self._protocol_factory,
+                    self._sock,
+                )
+            except OSError as err:
+                _LOGGER.error(
+                    "Can't create socket pair for %s (%s): %s",
+                    channel.ip_address,
+                    channel.id,
+                    err,
+                )
+                return
+
+            reader_task = self._loop.create_task(
+                self._channel_to_socket(transport),
+                name=f"SocketConnectorReaderTask {channel.ip_address} ({channel.id})",
+            )
+
+            try:
+                await adopt(app_sock, channel.ip_address)
+            except Exception:
+                _LOGGER.exception(
+                    "Application failed to adopt the connection from %s (%s)",
+                    channel.ip_address,
+                    channel.id,
+                )
+                return
+            # The application owns its end from here on.
+            app_sock = None
+
+            await self._connection_lost
+        finally:
+            self._finished = True
+            if app_sock is not None:
+                # Safe if the application closed or detached it already.
+                with suppress(OSError):
+                    app_sock.close()
+            if self._transport is not None:
+                # No-op if the transport is closed already.
+                self._transport.abort()
+            elif not self._protocol_created and self._sock is not None:
+                # The event loop never took our end.
+                with suppress(OSError):
+                    self._sock.close()
+                self._sock = None
+            # Queues the CLOSE behind the data that is waiting to be sent. If
+            # the peer closed the channel this only cleans up.
+            self._multiplexer.delete_channel(channel)
+            if reader_task is not None:
+                await self._stop_reader(reader_task)
+
+    @staticmethod
+    async def _stop_reader(reader_task: asyncio.Task[None]) -> None:
+        """Cancel the channel reader and wait until it is gone."""
+        reader_task.cancel()
+        try:
+            await reader_task
+        except asyncio.CancelledError:
+            # Don't swallow our own cancellation
+            if (current_task := asyncio.current_task()) and current_task.cancelling():
+                raise
