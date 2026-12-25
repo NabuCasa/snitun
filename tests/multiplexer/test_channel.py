@@ -498,3 +498,23 @@ async def test_failed_pause_resume_callback_keeps_previous_state() -> None:
     with pytest.raises(RuntimeError):
         channel._on_local_output_under_water(True)
     assert channel._reader_paused is False
+
+
+async def test_output_size() -> None:
+    """Test the size of what a channel has waiting in the output queue."""
+    output = MultiplexerMultiChannelQueue(
+        OUTGOING_QUEUE_MAX_BYTES_CHANNEL,
+        OUTGOING_QUEUE_LOW_WATERMARK,
+        OUTGOING_QUEUE_HIGH_WATERMARK,
+    )
+    channel = MultiplexerChannel(output, IP_ADDR, snitun.PROTOCOL_VERSION)
+    other = MultiplexerChannel(output, IP_ADDR, snitun.PROTOCOL_VERSION)
+    assert channel.output_size == 0
+
+    channel.write_no_wait(b"test")
+    other.write_no_wait(b"other channel")
+    assert channel.output_size == HEADER_SIZE + 4
+
+    assert output.get_nowait().data == b"test"
+    assert channel.output_size == 0
+    assert other.output_size == HEADER_SIZE + 13
